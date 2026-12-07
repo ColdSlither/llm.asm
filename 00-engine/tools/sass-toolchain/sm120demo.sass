@@ -1,0 +1,5 @@
+LDC R1, c[0x0][0x37c] | stall=1
+IADD R11, R0, R11 | stall=1
+VIMNMX.S32 R7, R0, R7, !PT | stall=1
+EXIT | stall=5
+loop: BRA loop | stall=0 yield=1

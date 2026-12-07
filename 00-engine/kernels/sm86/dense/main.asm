@@ -15,6 +15,7 @@ default rel
 extern sys_mmap_anon, sys_munmap
 extern gg_im_end, gg_newline, str_len
 extern kv_fp16
+extern draft_layers
 extern gg_arch, gg_encode_prompt
 extern g_ctx
 extern g_gpu
@@ -63,6 +64,7 @@ opt_think:      db "--think", 0
 opt_tokens:     db "--tokens", 0
 opt_serial:     db "--pp-serial", 0
 opt_bench_pp:   db "--bench-pp", 0
+opt_draft_layers: db "--draft-layers", 0
 opt_help:       db "-h", 0
 opt_help2:      db "--help", 0
 
@@ -265,6 +267,12 @@ _start:
     jnz     .set_bench_pp
 
     mov     rdi, r14
+    lea     rsi, [rel opt_draft_layers]
+    call    str_eq
+    test    eax, eax
+    jnz     .set_draft_layers
+
+    mov     rdi, r14
     mov     rsi, [r13 + rbx*8 + 8]     ; argv[argc] is null
     call    sample_parse_arg
     test    eax, eax
@@ -365,6 +373,16 @@ _start:
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
     mov     [rel cfg_bench_pp], rax
+    inc     rbx
+    jmp     .arg_lp
+
+.set_draft_layers:
+    inc     rbx
+    cmp     rbx, r12
+    jae     .show_usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    mov     [rel draft_layers], eax
     inc     rbx
     jmp     .arg_lp
 

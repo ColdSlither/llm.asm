@@ -91,6 +91,21 @@ section .rodata
 str_dev_ctl:    db "/dev/nvidiactl", 0
 str_dev_uvm:    db "/dev/nvidia-uvm", 0
 str_dev_pfx:    db "/dev/nvidia", 0
+str_pci_tmpl:   db "/sys/bus/pci/devices/0000:00:00.0/device", 0
+PCI_TMPL_LEN    equ $ - str_pci_tmpl
+str_hex:        db "0123456789abcdef"
+; PCI device id -> SM count, for the parts this build can identify. Anything not
+; listed keeps the 82-SM heuristic the kernels were tuned on, so unknown hardware
+; behaves exactly as it did before.
+sm_table:
+                dw 0x2d04, 36          ; RTX 5060 Ti 16 GB (GB206) -- VERIFIED on silicon
+                dw 0x2d05, 36          ; RTX 5060 Ti 8 GB (GB206-300)
+                dw 0x2d83, 20          ; RTX 5050 (GB207) -- 20 SM per Wikipedia/NVIDIA
+                dw 0x2f04, 48          ; RTX 5070 (GB205) -- 48 SM per Wikipedia/NVIDIA
+                dw 0x2c05, 70          ; RTX 5070 Ti (GB203) -- 70 SM per NVIDIA PDF
+                dw 0x2c02, 84          ; RTX 5080 (GB203) -- 84 SM
+                dw 0x2b85, 170         ; RTX 5090 (GB202) -- 170 SM
+                dw 0, 0                ; terminator
 ; The kernels and QMD layout are fixed at build time, so gpu_init attaches only
 ; the compute class they run on and fails before any submission otherwise.
 %ifdef SASS_SM120
@@ -103,6 +118,8 @@ msg_no_class_len equ $ - msg_no_class
 section .bss
 alignb 64
 global g_gpu
+global g_sm_count
+global draft_layers
 g_gpu:          resb GPU_CTX_SIZE
 
 ; Static ioctl scratch buffers (zero stack bloat!)
@@ -113,6 +130,11 @@ g_uvm_mapext:   resb UVM_MAPEXT_SIZE            ; 9264 bytes
 alignb 64
 g_tmp_params:   resb 512                        ; generic params scratch
 g_dev_path:     resb 32                         ; "/dev/nvidiaX\0"
+g_pci_path:     resb 64                         ; "/sys/bus/pci/devices/BBBB:SS:DD.F/device"
+g_pci_buf:      resb 32                         ; text from that file ("0x2d04\n")
+g_pci_devid:    resd 1                          ; PCI device id, 0 if unreadable
+g_sm_count:     resd 1                          ; multiprocessor count (82 = unknown)
+draft_layers:   resd 1                          ; self-spec draft layer count (0 = full model)
 %ifdef SASS_SM120
 alignb 64
 g_qmd5_stage:   resb QMD_SIZE + QMD5_SIZE + 8   ; cached v03 copy + v05 build (gpu_qmd_to_v5)
@@ -153,6 +175,152 @@ open_rw:
     xor     r10d, r10d
     mov     eax, SYS_openat
     syscall
+    ret
+
+; put_hex4(rdi = dest, eax = value) -> 4 lowercase hex digits
+put_hex4:
+    lea     r9, [rel str_hex]
+    mov     ecx, eax
+    shr     ecx, 12
+    and     ecx, 15
+    mov     r10b, [r9 + rcx]
+    mov     [rdi], r10b
+    mov     ecx, eax
+    shr     ecx, 8
+    and     ecx, 15
+    mov     r10b, [r9 + rcx]
+    mov     [rdi + 1], r10b
+    mov     ecx, eax
+    shr     ecx, 4
+    and     ecx, 15
+    mov     r10b, [r9 + rcx]
+    mov     [rdi + 2], r10b
+    mov     ecx, eax
+    and     ecx, 15
+    mov     r10b, [r9 + rcx]
+    mov     [rdi + 3], r10b
+    ret
+
+; put_hex2(rdi = dest, eax = value) -> 2 lowercase hex digits
+put_hex2:
+    lea     r9, [rel str_hex]
+    mov     ecx, eax
+    shr     ecx, 4
+    and     ecx, 15
+    mov     r10b, [r9 + rcx]
+    mov     [rdi], r10b
+    mov     ecx, eax
+    and     ecx, 15
+    mov     r10b, [r9 + rcx]
+    mov     [rdi + 1], r10b
+    ret
+
+; ---------------------------------------------------------------------------
+; pci_sm_count(rdi = CARDINFO entry)
+; Reads the card's own PCI device id from sysfs using the domain/bus/slot/function
+; that CARD_INFO already reported, then maps it to a multiprocessor count. The
+; result decides GEMM tile selection: the 64x128 tile assumes enough CTAs for an
+; 82-SM device, which starves a 36-SM part. Unknown ids leave g_sm_count at 82, so
+; behaviour on unrecognised hardware is unchanged.
+; ---------------------------------------------------------------------------
+pci_sm_count:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r13, rdi
+
+    lea     rbx, [rel g_pci_path]
+    lea     rsi, [rel str_pci_tmpl]
+    mov     rdi, rbx
+    mov     ecx, PCI_TMPL_LEN
+    rep     movsb
+
+    mov     eax, [r13 + CARDINFO_PCI_DOMAIN]
+    lea     rdi, [rbx + 21]
+    call    put_hex4
+    movzx   eax, byte [r13 + CARDINFO_PCI_BUS]
+    lea     rdi, [rbx + 26]
+    call    put_hex2
+    movzx   eax, byte [r13 + CARDINFO_PCI_BUS + 1]
+    lea     rdi, [rbx + 29]
+    call    put_hex2
+    movzx   eax, byte [r13 + CARDINFO_PCI_BUS + 2]
+    lea     r9, [rel str_hex]
+    and     eax, 15
+    mov     r10b, [r9 + rax]
+    mov     [rbx + 32], r10b
+
+    mov     rdi, AT_FDCWD
+    mov     rsi, rbx
+    xor     edx, edx                     ; O_RDONLY
+    mov     eax, SYS_openat
+    syscall
+    test    rax, rax
+    js      .done
+
+    mov     r12d, eax
+    mov     edi, r12d
+    lea     rsi, [rel g_pci_buf]
+    mov     edx, 31
+    mov     eax, SYS_read
+    syscall
+    mov     r13, rax
+    mov     edi, r12d
+    mov     eax, SYS_close
+    syscall
+    test    r13, r13
+    jle     .done
+
+    lea     rsi, [rel g_pci_buf]
+    cmp     byte [rsi], '0'
+    jne     .parse
+    cmp     byte [rsi + 1], 'x'
+    jne     .parse
+    add     rsi, 2
+.parse:
+    xor     eax, eax
+.loop:
+    movzx   ecx, byte [rsi]
+    cmp     cl, '0'
+    jb      .parsed
+    cmp     cl, '9'
+    jbe     .decimal
+    or      cl, 0x20
+    cmp     cl, 'a'
+    jb      .parsed
+    cmp     cl, 'f'
+    ja      .parsed
+    sub     cl, 'a' - 10
+    jmp     .acc
+.decimal:
+    sub     cl, '0'
+.acc:
+    shl     eax, 4
+    movzx   ecx, cl
+    add     eax, ecx
+    inc     rsi
+    jmp     .loop
+.parsed:
+    test    eax, eax
+    jz      .done
+    mov     [rel g_pci_devid], eax
+
+    lea     rdx, [rel sm_table]
+.lookup:
+    movzx   ecx, word [rdx]
+    test    ecx, ecx
+    jz      .done
+    cmp     eax, ecx
+    je      .hit
+    add     rdx, 4
+    jmp     .lookup
+.hit:
+    movzx   ecx, word [rdx + 2]
+    mov     [rel g_sm_count], ecx
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
     ret
 
 ; do_ioctl(rdi = fd, rsi = req, rdx = arg) -> rax
@@ -1178,6 +1346,14 @@ gpu_init:
     mov     [rbx + GPU_MINOR], eax
     mov     rax, [rsi + CARDINFO_FB_SIZE]
     mov     [rbx + GPU_FB_SIZE], rax
+
+    ; Identify the part so tile selection can match its real SM count.
+    mov     dword [rel g_sm_count], 82   ; unknown id keeps the old heuristic
+    mov     [rel g_pci_devid], 0
+    mov     rdi, rsi
+    push    rsi
+    call    pci_sm_count
+    pop     rsi
 
     ; Build "/dev/nvidia<minor>" in g_dev_path
     lea     rdi, [rel g_dev_path]

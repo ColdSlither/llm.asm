@@ -73,13 +73,14 @@ class Instruction:
         return f"{guard}{name} {operands}".rstrip() + " | " + str(self.control)
 
     def branch_target(self):
-        return int(FIELDS["T"].format(self.values["T"], self.pc), 0)
+        key = "T120" if "T120" in self.values else "T"
+        return int(FIELDS[key].format(self.values[key], self.pc), 0)
 
 
 def decode(word, pc, arch="SM86"):
     for form in OPCODES.get(word & 0xfff, ()):
         if arch in form.arches and word & form.fixed == form.base:
-            fields = {k: (word & FIELDS[k].mask) >> FIELDS[k].pos for k in form.keys}
+            fields = {k: FIELDS[k].extract(word) for k in form.keys}
             return Instruction(pc, form, fields, word >> 12 & 15, Control.decode(word))
     raise ValueError(f"{pc:#x}: unknown encoding {word:032x}")
 
@@ -108,8 +109,8 @@ def encode(op, pc, labels, control, arch="SM86"):
         raise ValueError(f"expected instruction, got {op!r}")
     name = m[3].upper()
     operands = re.sub(r"\s*,\s*", ", ", (m[4] or "").strip())
-    if name.startswith(("LD", "ST")):
-        operands = re.sub(r"\[([^\]]+)\]", memory_operand, operands)
+    if name.startswith(("LDG", "LDS", "STG", "STS")):
+        operands = re.sub(r"(?<!desc)\[([^\]]+)\]", memory_operand, operands)
     guard = 7 if not m[2] or m[2].upper() == "PT" else int(m[2][1])
     if m[1]:
         guard |= 8
@@ -143,7 +144,7 @@ def encode(op, pc, labels, control, arch="SM86"):
             word |= guard << 12
         for key, token in match.groupdict().items():
             field = FIELDS[key]
-            word |= field.parse(token, pc, labels) << field.pos
+            word |= field.place(field.parse(token, pc, labels))
         return word
     raise ValueError(f"unknown instruction or operand form {op!r}")
 

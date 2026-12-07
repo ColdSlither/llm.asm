@@ -48,7 +48,7 @@ def verify(image, arch, oracle=None):
     findings = []
     for i, (start, name) in enumerate(image.entries):
         stop = image.entries[i+1][0] if i+1 < len(image.entries) else len(image.data)
-        for f in audit(ops[start//16:stop//16], all_entries=image.raw):
+        for f in audit(ops[start//16:stop//16], all_entries=image.raw, arch=arch):
             findings.append(dict(kernel=name, **asdict(f)))
     return dict(path=str(image.path), kernels=len(image.entries), slots=len(ops),
                 roundtrip_bytes=len(image.data), nvdisasm=bool(oracle),
@@ -62,7 +62,7 @@ def main():
     d = sub.add_parser("dis", help="emit reassemblable text")
     v = sub.add_parser("verify", help="audit raw images or directories of NASM objects")
     for sp in (a,d,v):
-        sp.add_argument("--arch", choices=["SM70", "SM86", "SM89"], default="SM86", type=str.upper)
+        sp.add_argument("--arch", choices=["SM70", "SM86", "SM89", "SM120"], default="SM86", type=str.upper)
     for sp in (a,d):
         sp.add_argument("input", type=Path)
         sp.add_argument("-o", "--output", type=Path, required=sp == a)

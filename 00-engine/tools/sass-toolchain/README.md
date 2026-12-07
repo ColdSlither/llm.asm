@@ -1,4 +1,4 @@
-# SM86 / SM89 SASS toolchain
+# SM86 / SM89 / SM120 SASS toolchain
 
 Assemble readable kernel source into little-endian 16-byte instructions, disassemble raw code back to editable source, and audit its scheduling on the CPU. The assembler and disassembler use Python 3 and the standard library. The encoding table covers the project's phase 07 and 08 kernels, with 115 operand forms on Ampere and four additional FP8 QMMA forms on Ada. Unsupported encodings produce an error at their byte offset.
 
@@ -16,6 +16,43 @@ python3 -B sass.py verify ../07-gpu-sass ../08-qwen35-moe --json
 The directory scan reads `.o` and `.bin` files recursively. For NASM host objects it uses GNU `nm` and `objcopy` to identify the SASS symbols and extract only the corresponding part of `.rodata`. It counts host-only objects separately. A raw file has one unnamed image entry, so its audit considers every instruction a potential control-flow entry. An object with symbols is analyzed from each kernel's own entry, with branches constrained to its extent.
 
 Use `--arch SM89` on each command for Ada. The default is `SM86`. The Ada forms include the four E4M3/E5M2 input pairs for `QMMA.16832.F32`, with FP32 accumulation. The test suite includes a machine word emitted by CUDA 12.8 `ptxas -arch=sm_89`. [NVIDIA PTX instruction reference](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma)
+
+# SM120
+
+SM120 shares most encodings with SM80x, which is why the existing table mostly carries over. Verified against NVIDIA's own decoder: **115 of 116 SM86 forms are still accepted by `nvdisasm -b SM120`**. The one exception is the constant-bank `IMAD.MOV.U32` form, which Blackwell rejects; it becomes `LDC`.
+
+What actually differs, all proven from `ptxas 13.3 -arch=sm_120` output and the pack's own bytes:
+
+- Branch displacement counts **4-byte units** in two ranges, `lo[23:16]` plus `hi[81:34]` (see `Target120`). The end-of-kernel self branch is that form at -1.
+- Uniform registers are **8 bits**, so `URZ` is `0xff` rather than `0x3f`. That changes the zero-descriptor constant on `LDG`/`STG` and the width of every `UR` operand.
+- Constant-bank access is `LDC`/`LDCU`, not an ALU instruction with a `c[]` operand. `LDCU` scales its offset by 8, not 4.
+- `IMNMX` became `VIMNMX.S32` (`0x848`), `IADD3` has a two-operand `IADD` sibling, and `I2IP`'s `.SAT` moved from `hi[12]` to `hi[10]`.
+- `BAR.SYNC` carries `DEFER_BLOCKING` (`hi` bit 16); `CCTL.IVALL` has a different bit pattern than Volta's.
+- `LDG`/`STG` may name a descriptor: `desc[URn]`, index in `lo[39:32]` for loads and `hi[7:0]` for stores.
+
+Result: the full dense pack decodes and re-assembles byte-exactly, **62 kernels, 16,864 slots, zero unknown encodings, zero errors**, and `make verify-sass TARGET=nvidia-gb20x` exits 0.
+
+Against raw `ptxas` output the table covers 260 of 280 slots in a test kernel. The remaining 20 are compiler-only variants the pack never emits: `LEA`, uniform-operand `ISETP`/`SHF`/`IMAD`, `BSSY`/`BSYNC.RECONVERGENT`, and `F2I.TRUNC`.
+
+## SM120 hazard model
+
+`hazards.py` now knows the architecture. With `--arch SM120` it adds three checks:
+
+- **Late reads.** Memory, `SHFL`, `MUFU`, the conversions, `LDC` and atomics read their sources when their pipe serves them, not at issue. A later write to one of those registers must first wait on the reader's read barrier (or its write barrier, which retires after the read). Reported as `late-read`. Guards are respected: reads and writes under opposite polarities of one predicate never collide, and redefining a predicate retires its guard.
+- **Barrier latency.** A scoreboard set is not visible for one more cycle, so a wait on barrier *b* must come at least 2 issue cycles after *b* was set. The pack's `SASS_STALL` macro enforces this when emitting; this check verifies it on the bytes. Reported as `barrier-latency`.
+- **Stall 0.** A slot with a zero stall is illegal on SM120 unless the yield bit is set. Reported as `stall-yield`.
+
+Validated both ways: it fires on `STS [R2], R4 | rd=4` followed by `MOV R4, R5` with no wait, clears when the writer adds `wait=0x10`, ignores non-decoupled writers, flags a barrier wait one cycle after the set and clears it at two, and reports **zero findings of every SM120 class** on the full 16,864-slot pack and on 280 slots of `ptxas 13.3` output. The pack result matches the independent `audit_sass.py --sm120`. Eight hazard tests pin that behaviour.
+
+**The 400 `untracked-result` sites were false positives.** All 400 were `F2FP.PACK_AB` (210), `I2FP.F32.S32` (126) and `I2IP.S8.S32.SAT` (64), that is, fixed-latency conversions. ptxas arms no write barrier on them either: its own `I2FP.F32.S32` is emitted with `wr=7` and `stall=4` on both sm_86 and sm_120. They are scheduled by latency, not by scoreboard. Fixed-latency conversions are now classed `XU_FIXED` and excluded from `untracked-result`; only genuinely variable pipes (MUFU, SHFL, memory, F2I) still require a barrier.
+
+What replaces it is the check that actually matters:
+
+- **Dependent issue.** A fixed-latency result must not be consumed too soon. Latencies follow the porting table: FMA->FMA 4, ALU->ALU 5 on SM120, mixed FMA/ALU 5, `IMAD.WIDE` into a memory address 5. Reported as `dependent-issue`, first miss per register.
+
+Result on the pack: **zero `dependent-issue`**, so the hand scheduling holds up under the table, and warnings fall from 472 to 72 (`scoreboard-WAW` 70, `tensor-latency` 2) with 324 `register-bank` notes and 0 errors. Tests pin both directions: an FFMA consumed 1 cycle later is flagged and cleared at 4; an ALU chain is flagged at 4 and cleared at 5; `I2FP` without a barrier is clean while `MUFU` without one is still flagged.
+
+`test_sm120.py` holds the captured vectors. Each must decode to the expected text and re-encode to the same 16 bytes.
 
 ## Source format
 

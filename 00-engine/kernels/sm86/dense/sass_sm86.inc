@@ -475,6 +475,16 @@
     dq (0x0000000000001800 | ((%4) & 255) | (%5))
 %endmacro
 
+; S_HMMA_16816_F16 Rd2, Ra4, Rb2, Rc2_or_RZ, ctrl [, pred]
+; Same as F32 but the accumulator is FP16: D/C are 2 registers (each u32 holds 2 FP16)
+; instead of 4 FP32. The hardware reads the type at bits [15:12] = 0x08 (vs 0x18 for F32).
+; On this card FUSE_SS_FMLA16 = 0, so this is the FULL-rate path (~91.8 TF/s) rather than
+; the capped FP32-accumulate path (~47.3).
+%macro S_HMMA_16816_F16 5-6 PRED_PT
+    dq (0x023c | (((%6) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 255) << 32))
+    dq (0x0000000000000800 | ((%4) & 255) | (%5))
+%endmacro
+
 ; S_F32_TO_F16_PACK Rd, Rhi, Rlo, ctrl [, pred]  (F2FP.PACK_AB: Rlo->low f16, Rhi->high f16)
 ; Verified against ptxas V12.8.93: F2FP.PACK_AB R34, R14, R15 => lo=0x0000000f0e22723e, hi=...000000ff
 %macro S_F32_TO_F16_PACK 4-5 PRED_PT

@@ -43,6 +43,7 @@ extern compute_rope_cs
 
 ; --- NVRM & SM86 SASS symbols ---
 extern g_gpu
+extern g_sm_count
 extern gpu_init
 extern gpu_alloc
 extern gpu_submit_compute
@@ -146,7 +147,16 @@ extern k_copy_last_x
 %define GMOD_NUM_QMDS_BP    392     ; u32 (e.g. 281)
 %define GMOD_NUM_QMDS_BPL   396     ; u32 (e.g. 286)
 %define GMOD_CHAIN5_VA      400     ; Blackwell: v05 shadows of all packed chains, 512B stride
-%define GMOD_SIZE           416
+; Self-spec draft: a second packed chain = layers 0..N-1 + selection tail, plus
+; its own QMD-copy region and pushbuffer, so the truncated model and the full
+; model coexist in the same bake.
+%define GMOD_CHAIN_DRAFT_VA 408     ; packed 256B chained QMDs for the N-layer draft
+%define GMOD_QMDS_DRAFT_VA  416     ; QMD copy region: first N layers' slots + tail, 1024B stride
+%define GMOD_PB_DRAFT_VA    424     ; draft pushbuffer (kicks GMOD_CHAIN_DRAFT_VA)
+%define GMOD_PB_DRAFT_DW    432     ; u32 dwords in pb_draft
+%define GMOD_NUM_QMDS_DRAFT 436     ; u32 chain QMD count (draft layer slots + 1 tail)
+%define GMOD_DRAFT_SLOTS    440     ; u32 slot count of the first N layers (layer QMDs only)
+%define GMOD_SIZE           448
 
 %define MAX_PREFILL_CHUNK   512
 %define BATCH_PREFETCH_BYTES 16384
@@ -180,6 +190,7 @@ gqa_group: resd 1
 gqa_pair: resd 1
 global kv_fp16
 kv_fp16: resd 1
+extern draft_layers
 emb_qc: resd 1
 emb_stride: resd 1
 out_qc: resd 1
@@ -1775,6 +1786,12 @@ gpu_model_init:
 .ctrl_size:
     imul    rdi,rax
     add     rdi,8192
+    ; Self-spec draft extra: (r12+1) QMD slots + a packed chain + pushbuffer.
+    ; draft_slots <= r12, so over-allocate with the full decode slot budget.
+    lea     rax, [r12 + 1]
+    imul    rax, 1280
+    add     rax, 256
+    add     rdi, rax
     mov     rsi, (GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA)
     call    gpu_alloc
     test    rax, rax
@@ -1809,11 +1826,32 @@ gpu_model_init:
     add     rcx,r12
     mov     [rbp+GMOD_CHAIN_DEC_VA],rcx
     add     rcx,r12
+    mov     [rbp+GMOD_CHAIN_DRAFT_VA],rcx    ; self-spec draft (layers 0..N-1 + tail)
+    add     rcx,r12
     mov     [rbp+GMOD_CHAIN_BP_VA],rcx
     add     rcx,r13
     mov     [rbp+GMOD_CHAIN_BPL_VA],rcx
     add     rcx,r13
     mov     [rbp+GMOD_CHAIN5_VA],rcx
+    ; Self-spec draft region VAs: QMD copy and pushbuffer, placed after the
+    ; v05 shadow region (which is (r12+r13)*4 bytes on Blackwell, 0 on Ampere).
+    mov     rax, r12
+    add     rax, r13
+%ifdef SASS_SM120
+    shl     rax, 2                          ; (r12+r13)*4 = shadow region bytes
+%else
+    xor     eax, eax                        ; no v05 shadows on Ampere
+%endif
+    add     rcx, rax
+    mov     [rbp + GMOD_QMDS_DRAFT_VA], rcx
+    ; Draft QMD copy bytes: (r12_slots+1)*1024. Recover r12_slots from
+    ; r12_bytes (r12 was shl'd by 8 above, so shr 8 recovers the slot count).
+    mov     rax, r12
+    shr     rax, 8                          ; rax = layers*14+8 (= r12_slots)
+    inc     rax
+    shl     rax, 10                         ; (r12_slots+1)*1024
+    add     rcx, rax
+    mov     [rbp + GMOD_PB_DRAFT_VA], rcx
 
     ; ========================================================================
     ; Resolve embedding & LM-head quant classes and row strides
@@ -1891,11 +1929,22 @@ gpu_model_init:
     inc     qword [rsp + 168]
 
     ; --- Layer Loop: bake native Q8_0 / Q4_K / Q6_K decode slots per layer ---
+    ; Self-spec draft: bake the FULL model always. The draft is packed later as
+    ; a prefix of the full decode chain + selection tail, so its slot count is
+    ; recorded at the layer-N boundary here instead of truncating the bake.
     mov     qword [rsp + 160], 0
 .bake_layer_lp:
     mov     r12, [rsp + 160]
     cmp     r12, [rbx + CTX_N_LAYERS]
     jae     .bake_layers_done
+    cmp     dword [rel draft_layers], 0
+    je      .no_draft_record
+    mov     eax, [rel draft_layers]
+    cmp     r12, rax
+    jne     .no_draft_record
+    mov     eax, [rsp + 168]
+    mov     [rbp + GMOD_DRAFT_SLOTS], eax
+.no_draft_record:
 
     mov     rdi, r12
     call    load_layer_info
@@ -3150,6 +3199,58 @@ gpu_model_init:
     mov     edx, [rbp + GMOD_NUM_QMDS_DEC]
     call    chain_to_v5
 
+    ; --- Self-spec draft chain: copy layers 0..N-1 + tail, pack, shadow, PB ---
+    cmp     dword [rel draft_layers], 0
+    je      .no_draft_chain
+    push    rdi                                 ; save whatever rdi holds
+
+    ; Copy layer QMDs: DRAFT_SLOTS * 1024 bytes from QMDS_VA -> QMDS_DRAFT_VA.
+    mov     rsi, [rbp + GMOD_QMDS_VA]
+    mov     rdi, [rbp + GMOD_QMDS_DRAFT_VA]
+    mov     edx, [rbp + GMOD_DRAFT_SLOTS]
+    ; test + fall thru to zero-slot case
+    test    edx, edx
+    jz      .draft_layers_copied
+    imul    ecx, edx, 128                        ; draft_slots * 128 qwords
+    cld
+    rep     movsq
+.draft_layers_copied:
+    ; Copy the tail slot (index NUM_QMDS_DEC - 1 in the source).
+    mov     rsi, [rbp + GMOD_QMDS_VA]
+    mov     edx, [rbp + GMOD_NUM_QMDS_DEC]
+    test    edx, edx
+    jz      .draft_tail_copied
+    dec     edx
+    imul    rax, rdx, 1024                       ; byte offset to tail
+    add     rsi, rax
+    mov     ecx, 128                             ; 1024 / 8 qwords
+    rep     movsq
+.draft_tail_copied:
+
+    ; Pack the draft chain (draft_slots + 1 tail QMD).
+    mov     rdi, [rbp + GMOD_CHAIN_DRAFT_VA]
+    mov     rsi, [rbp + GMOD_QMDS_DRAFT_VA]
+    mov     edx, [rbp + GMOD_DRAFT_SLOTS]
+    inc     edx
+    mov     [rbp + GMOD_NUM_QMDS_DRAFT], edx
+    mov     r8,  [rbp + GMOD_TAIL_FLAG_VA]
+    call    bake_packed_chain
+
+    ; v05 shadow for the draft chain (must precede build_pushbuf, which calls
+    ; chain_v5_va internally and needs the shadow ready).
+    mov     rdi, [rbp + GMOD_CHAIN_DRAFT_VA]
+    mov     edx, [rbp + GMOD_NUM_QMDS_DRAFT]
+    call    chain_to_v5
+
+    ; Draft pushbuffer.
+    mov     rdi, [rbp + GMOD_PB_DRAFT_VA]
+    mov     rsi, [rbp + GMOD_CHAIN_DRAFT_VA]
+    call    build_pushbuf
+    mov     [rbp + GMOD_PB_DRAFT_DW], eax
+
+    pop     rdi
+.no_draft_chain:
+
     mov     rdi, [rbp + GMOD_PB_PREFILL_VA]
     mov     rsi, [rbp + GMOD_CHAIN_PREF_VA]
     call    build_pushbuf
@@ -3297,6 +3398,45 @@ gpu_forward:
     pop     rbx
     ret
 .invalid:
+    mov     eax,-1
+    ret
+
+; ============================================================================
+; uint32 gpu_forward_draft(uint32 token_id, uint64 pos)
+; rdi = token_id, rsi = pos
+; Single-token forward through the self-spec DRAFT chain (first N layers + tail),
+; reusing the same state, KV-cache base and tail flag as gpu_forward. Returns the
+; draft argmax token in eax (or -1 on an invalid token/pos). No-op-safe: callers
+; must only invoke it after --draft-layers N baked a draft chain.
+; ============================================================================
+gpu_forward_draft:
+    cmp     rsi,[g_ctx+CTX_MAX_SEQ]
+    jae     .fd_invalid
+    cmp     edi,[g_ctx+CTX_VOCAB_SIZE]
+    jae     .fd_invalid
+    push    rbx
+    lea     rbx, [rel g_gmod]
+
+    mov     r8, [rbx + GMOD_STATE_VA]
+    mov     [r8 + 0], edi
+    mov     [r8 + 4], esi
+    mov     r8, [rbx + GMOD_TAIL_FLAG_VA]
+    mov     qword [r8], 0
+    sfence
+
+    mov     rdi, [rbx + GMOD_PB_DRAFT_VA]
+    mov     esi, [rbx + GMOD_PB_DRAFT_DW]
+    call    gpu_submit_compute
+
+    mov     rdi, [rbx + GMOD_TAIL_FLAG_VA]
+    mov     esi, 1
+    call    gpu_wait_u64
+
+    mov     r8, [rbx + GMOD_STATE_VA]
+    mov     eax, [r8 + 8]
+    pop     rbx
+    ret
+.fd_invalid:
     mov     eax,-1
     ret
 
@@ -3527,6 +3667,13 @@ gpu_prefill_batch:
     mov     r9d, 0x00800030
     cmp     qword [rsp + 56], 64
     jbe     .kq_tile
+    ; The 64x128 tile needs its larger SMEM window, which costs CTAs per SM.
+    ; Only the >= 80-SM devices it was tuned for recover that cost; measured on a
+    ; 36-SM GB206 it loses at every prompt size (2641 -> 3272 tok/s when the
+    ; 64x64 tile is used instead). Never hand it the 64x64 config words to save
+    ; memory: the kernel then under-reads its tiles and emits garbage.
+    cmp     dword [rel g_sm_count], 80
+    jb      .kq_tile
     ; Keep enough independent row tiles to fill the 82-SM device.
     mov     eax, [r11 + bp_patch.m_dim]
     imul    eax, edx

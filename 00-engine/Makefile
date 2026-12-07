@@ -80,10 +80,10 @@ verify-static: linux
 		echo "$$headers" | grep -Eq 'GNU_STACK.* RW '; \
 	done
 
-verify-sass: $(BIN)/asm-llm-gpu $(BIN)/qwen35
+verify-sass: $(BIN)/asm-llm-gpu $(if $(filter qwen35,$(UNPORTED_BINS)),,$(BIN)/qwen35)
 	python3 tools/sass-toolchain/sass.py verify --arch $(SASS_ARCH) $(if $(NVDISASM),--nvdisasm "$(NVDISASM)",) \
 		$(KERNELS)/dense/build/kernels_sm86.o \
-		$(KERNELS)/qwen35-moe/build/kernels.o
+		$(if $(filter qwen35,$(UNPORTED_BINS)),,$(KERNELS)/qwen35-moe/build/kernels.o)
 
 test-cpu: engine
 	$(MAKE) -C $(RUNTIME)/http-server test
