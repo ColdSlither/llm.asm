@@ -21,6 +21,7 @@ extern g_ctx
 extern g_gpu
 extern gpu_model_init
 extern gpu_forward
+extern gpu_forward_draft
 extern gpu_prefill_batch
 extern g_gmod
 extern tok_build_chat_prompt
@@ -65,6 +66,7 @@ opt_tokens:     db "--tokens", 0
 opt_serial:     db "--pp-serial", 0
 opt_bench_pp:   db "--bench-pp", 0
 opt_draft_layers: db "--draft-layers", 0
+opt_alpha_probe: db "--alpha-probe", 0
 opt_help:       db "-h", 0
 opt_help2:      db "--help", 0
 
@@ -90,6 +92,11 @@ msg_stats5:     db " tok/s)", 10, 0
 msg_tok_hdr:    db "Gen token IDs: ", 0
 msg_sp:         db " ", 0
 msg_nl:         db 10, 0
+msg_alpha_lbl:  db 10, "Alpha draft==full: ", 0
+msg_alpha_sl:   db "/", 0
+msg_alpha_d0:   db "  first draft=", 0
+msg_alpha_f0:   db " full=", 0
+msg_alpha_need: db "[FAIL] --alpha-probe needs --draft-layers N (draft chain not baked)", 10, 0
 
 align 8
 d_1e6:          dq 1000000.0
@@ -121,6 +128,13 @@ cfg_think:      resq 1
 cfg_print_toks: resq 1
 cfg_pp_serial:  resq 1
 cfg_bench_pp:   resq 1
+cfg_alpha_probe: resq 1
+alpha_hits:     resq 1
+alpha_total:    resq 1
+alpha_draft:    resd 1
+alpha_d0:       resd 1
+alpha_f0:       resd 1
+alpha_seen:     resd 1
 
 section .text
 global _start
@@ -273,6 +287,12 @@ _start:
     jnz     .set_draft_layers
 
     mov     rdi, r14
+    lea     rsi, [rel opt_alpha_probe]
+    call    str_eq
+    test    eax, eax
+    jnz     .set_alpha_probe
+
+    mov     rdi, r14
     mov     rsi, [r13 + rbx*8 + 8]     ; argv[argc] is null
     call    sample_parse_arg
     test    eax, eax
@@ -386,6 +406,11 @@ _start:
     inc     rbx
     jmp     .arg_lp
 
+.set_alpha_probe:
+    mov     qword [rel cfg_alpha_probe], 1
+    inc     rbx
+    jmp     .arg_lp
+
 .show_usage:
     mov     edi, 2
     lea     rsi, [rel msg_usage]
@@ -396,6 +421,17 @@ _start:
 .args_done:
     cmp     qword [rel cfg_model], 0
     je      .show_usage
+
+    cmp     qword [rel cfg_alpha_probe], 0
+    je      .alpha_ok
+    cmp     dword [rel draft_layers], 0
+    jne     .alpha_ok
+    mov     edi, 2
+    lea     rsi, [rel msg_alpha_need]
+    call    write_cstr
+    mov     edi, 1
+    call    sys_exit_group
+.alpha_ok:
 
     cmp     qword [rel cfg_serve_abi], 0
     je      .serve_defaults_done
@@ -802,11 +838,37 @@ _start:
     jae     .decode_done
 
 %%advance_kv:
+    ; --- alpha probe: draft-tail argmax at this position, then the full forward ---
+    cmp     qword [rel cfg_alpha_probe], 0
+    je      %%no_alpha
+    mov     edi, r15d
+    mov     rsi, r13
+    call    gpu_forward_draft
+    mov     [rel alpha_draft], eax
+    cmp     dword [rel alpha_seen], 0
+    jne     %%seen_draft
+    mov     [rel alpha_d0], eax
+%%seen_draft:
+    inc     qword [rel alpha_total]
+%%no_alpha:
     ; Run next decode step on RTX 3090 (1 doorbell write -> 256 SM86 SASS kernels!)
     mov     edi, r15d
     mov     rsi, r13
     mov     edx, 1
     call    gpu_forward
+    cmp     qword [rel cfg_alpha_probe], 0
+    je      %%no_alpha_cmp
+    cmp     eax, [rel alpha_draft]
+    jne     %%no_alpha_cmp
+    inc     qword [rel alpha_hits]
+%%no_alpha_cmp:
+    cmp     qword [rel cfg_alpha_probe], 0
+    je      %%seen_full_done
+    cmp     dword [rel alpha_seen], 0
+    jne     %%seen_full_done
+    mov     [rel alpha_f0], eax
+    mov     dword [rel alpha_seen], 1
+%%seen_full_done:
     mov     r15d, eax
     inc     r13
     jmp     %%decode_lp
@@ -817,6 +879,36 @@ _start:
     DECODE_LOOP 1
 
 .decode_done:
+    cmp     qword [rel cfg_alpha_probe], 0
+    je      .alpha_print_done
+    mov     edi, 2
+    lea     rsi, [rel msg_alpha_lbl]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rel alpha_hits]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_alpha_sl]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rel alpha_total]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_alpha_d0]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rel alpha_d0]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_alpha_f0]
+    call    write_cstr
+    mov     edi, 2
+    mov     esi, [rel alpha_f0]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+.alpha_print_done:
     call    sys_clock_ns
     sub     rax, r14                    ; rax = dec_ns
     pop     r14                         ; r14 = pref_ns

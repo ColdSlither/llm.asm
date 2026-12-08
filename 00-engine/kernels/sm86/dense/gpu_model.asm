@@ -258,6 +258,7 @@ f_one_const:    dd 0x3f800000           ; 1.0f
 section .text
 global gpu_model_init
 global gpu_forward
+global gpu_forward_draft
 global gpu_prefill_batch
 global gpu_read_logits
 
@@ -3215,23 +3216,26 @@ gpu_model_init:
     cld
     rep     movsq
 .draft_layers_copied:
-    ; Copy the tail slot (index NUM_QMDS_DEC - 1 in the source).
+    ; Copy the WHOLE post-layer suffix (final RMSNorm, LM head, argmax p1, argmax p2).
+    ; Copying only the last QMD left the argmax reducing a stale logits scratch, so the
+    ; draft disagreed with the full model even when every layer was included.
     mov     rsi, [rbp + GMOD_QMDS_VA]
     mov     edx, [rbp + GMOD_NUM_QMDS_DEC]
-    test    edx, edx
-    jz      .draft_tail_copied
-    dec     edx
-    imul    rax, rdx, 1024                       ; byte offset to tail
+    sub     edx, [rbp + GMOD_NUM_QMDS_PREF]
+    jbe     .draft_tail_copied
+    mov     eax, [rbp + GMOD_NUM_QMDS_PREF]
+    imul    rax, rax, 1024
     add     rsi, rax
-    mov     ecx, 128                             ; 1024 / 8 qwords
+    imul    ecx, edx, 128                        ; post QMD count * 1024 / 8
     rep     movsq
 .draft_tail_copied:
 
-    ; Pack the draft chain (draft_slots + 1 tail QMD).
+    ; Pack the draft chain: draft_slots + the full post-layer suffix.
     mov     rdi, [rbp + GMOD_CHAIN_DRAFT_VA]
     mov     rsi, [rbp + GMOD_QMDS_DRAFT_VA]
-    mov     edx, [rbp + GMOD_DRAFT_SLOTS]
-    inc     edx
+    mov     edx, [rbp + GMOD_NUM_QMDS_DEC]
+    sub     edx, [rbp + GMOD_NUM_QMDS_PREF]
+    add     edx, [rbp + GMOD_DRAFT_SLOTS]
     mov     [rbp + GMOD_NUM_QMDS_DRAFT], edx
     mov     r8,  [rbp + GMOD_TAIL_FLAG_VA]
     call    bake_packed_chain
